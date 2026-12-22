@@ -5,95 +5,238 @@
 # ]
 # ///
 
-import sys
-import time
 import argparse
 import os
+import re
 import subprocess
 import threading
 
-from watchdog.observers import Observer 
-from watchdog.events import FileSystemEvent, FileSystemMovedEvent, PatternMatchingEventHandler
+from watchdog.events import FileSystemEvent, PatternMatchingEventHandler
+from watchdog.observers import Observer
 
-parser = argparse.ArgumentParser(description="Ejecuta un comando cuando se completa una descarga")
-parser.add_argument("--steam", action="store_true")
-parser.add_argument("--browser", action="store_true") 
-parser.add_argument("path", nargs="?", default="~/Downloads")
-args = parser.parse_args()
+COMANDO = ["shutdown", "+1"]
+RUTA_STEAM = "~/.local/share/Steam/steamapps"
 
-command = "fastfetch"
+EXTENSIONES_TEMPORALES = (".part", ".crdownload", ".tmp")
 
-path = os.path.expanduser(args.path)
-steam_path = os.path.expanduser("~/.local/share/Steam/steamapps")
+# Bits del campo "StateFlags" de los archivos appmanifest_*.acf de Steam
+STEAM_ACTUALIZACION_EJECUTANDO = 256
+STEAM_ACTUALIZACION_PAUSADA = 512
+STEAM_ACTUALIZACION_INICIADA = 1024
+STEAM_DESCARGANDO = 1048576
+
+# Segundos que el contador debe permanecer en 0 antes de correr el comando.
+# Cubre el hueco entre que Steam termina un juego y empieza el siguiente de la cola.
+SEGUNDOS_DE_CONFIRMACION = 15
 
 
-def contar_extensiones(ruta: str, extensiones: set):
-    """Cuenta los archivos del directorio cuya extensión esté en el conjunto.
+class ContadorDescargas:
+    """Contador de descargas en curso, compartido entre Steam y el navegador.
 
-    Las extensiones del conjunto deben llevar el punto y estar en minúsculas.
-    Solo se revisa el primer nivel del directorio, sin subcarpetas."""
+    Guarda el identificador de cada descarga, de modo que varios eventos
+    sobre la misma descarga no la cuenten dos veces."""
 
-    cont_archivos = 0
-    ruta = os.path.expanduser(ruta)
-    with os.scandir(ruta) as entradas:
-        for archivo in entradas:
-            if os.path.isfile(archivo):
-                _ , extension = os.path.splitext(archivo)
-                if extension.lower() in extensiones:
-                    cont_archivos += 1
+    def __init__(self):
+        self._descargas = set()
+        self._candado = threading.Lock()
+        self._sin_descargas = threading.Event()
+        self._hubo_descarga_nueva = threading.Event()
 
-    return cont_archivos
+    def agregar(self, identificador: str):
+        with self._candado:
+            if identificador in self._descargas:
+                return
 
-descarga_terminada = threading.Event()
+            self._descargas.add(identificador)
+            self._sin_descargas.clear()
+            self._hubo_descarga_nueva.set()
+            print(f"Descarga detectada, hay {len(self._descargas)}")
 
-class BrEventHandler(PatternMatchingEventHandler):
-    def __init__(self, descargas_en_curso, **kwargs):
-        super().__init__(**kwargs)
-        self.descargas_en_curso = descargas_en_curso
+    def quitar(self, identificador: str):
+        with self._candado:
+            if identificador not in self._descargas:
+                return
 
-    def on_moved(self, event: FileSystemMovedEvent):
-        origen_temporal = event.src_path.endswith((".part", ".crdownload", ".tmp"))
-        destino_temporal = event.dest_path.endswith((".part", ".crdownload", ".tmp"))
+            self._descargas.remove(identificador)
+            print(f"Descarga finalizada, quedan {len(self._descargas)}")
 
-        if origen_temporal and not destino_temporal:
-            self.descargas_en_curso -= 1
-            print(f"Descarga completa, quedan {self.descargas_en_curso}")
+            if not self._descargas:
+                self._sin_descargas.set()
 
-            self.comprobar_descargas()
-    
-    def on_created(self, event: FileSystemEvent):
-        if event.src_path.endswith((".part", ".crdownload", ".tmp")):
-            self.descargas_en_curso += 1
+    def total(self) -> int:
+        with self._candado:
+            return len(self._descargas)
 
-    def on_deleted(self, event: FileSystemEvent):
-        if event.src_path.endswith((".part", ".crdownload", ".tmp")):
-            self.descargas_en_curso -= 1
+    def esperar_fin(self):
+        """Bloquea hasta que no queden descargas y no aparezcan nuevas."""
+        while True:
+            self._sin_descargas.wait()
+            self._hubo_descarga_nueva.clear()
 
-            self.comprobar_descargas()
+            llego_otra = self._hubo_descarga_nueva.wait(SEGUNDOS_DE_CONFIRMACION)
 
-    def comprobar_descargas(self):
-        if self.descargas_en_curso <= 0:
-            subprocess.run([command], text=True)
-            descarga_terminada.set()
+            if not llego_otra and self.total() == 0:
+                return
 
-def sit_download(path):
-    descargas_en_curso = contar_extensiones(path, {".part", ".crdownload", ".tmp"})
-    if descargas_en_curso == 0:
-        print("No hay descargas en curso")
-        return
 
-    descarga_terminada.clear()
-    event_handler = BrEventHandler(
-        descargas_en_curso,
-        patterns=["*.part", "*.crdownload", "*.tmp"],
-        ignore_directories=True,
+class ManejadorDescargas(PatternMatchingEventHandler):
+    """Base común: cada vez que un archivo cambia, se revisa su estado actual."""
+
+    EVENTOS_RELEVANTES = {"created", "modified", "moved", "deleted"}
+
+    def __init__(self, contador: ContadorDescargas, patrones: list[str]):
+        super().__init__(patterns=patrones, ignore_directories=True)
+        self.contador = contador
+        # Evita que el escaneo inicial y los eventos se pisen entre sí
+        self._candado_revision = threading.Lock()
+
+    def on_any_event(self, event: FileSystemEvent):
+        # Se ignoran los eventos de apertura y cierre, que provoca nuestra propia lectura
+        if event.event_type not in self.EVENTOS_RELEVANTES:
+            return
+
+        with self._candado_revision:
+            self.revisar(event.src_path)
+
+            if event.event_type == "moved":
+                self.revisar(event.dest_path)
+
+    def escanear(self, carpeta: str):
+        """Registra las descargas que ya estaban en curso (sin subcarpetas)."""
+        with self._candado_revision:
+            with os.scandir(carpeta) as entradas:
+                for entrada in entradas:
+                    if entrada.is_file():
+                        self.revisar(entrada.path)
+
+    def revisar(self, ruta: str):
+        raise NotImplementedError
+
+
+class ManejadorNavegador(ManejadorDescargas):
+    def __init__(self, contador: ContadorDescargas):
+        patrones = [f"*{extension}" for extension in EXTENSIONES_TEMPORALES]
+        super().__init__(contador, patrones)
+
+    def revisar(self, ruta: str):
+        es_temporal = ruta.lower().endswith(EXTENSIONES_TEMPORALES)
+
+        if es_temporal and os.path.isfile(ruta):
+            self.contador.agregar(ruta)
+        else:
+            self.contador.quitar(ruta)
+
+
+class ManejadorSteam(ManejadorDescargas):
+    def __init__(self, contador: ContadorDescargas):
+        super().__init__(contador, ["*appmanifest_*.acf"])
+
+    def revisar(self, ruta: str):
+        # Steam puede crear archivos auxiliares junto al manifiesto
+        if not ruta.endswith(".acf"):
+            return
+
+        try:
+            with open(ruta, encoding="utf-8", errors="replace") as manifiesto:
+                contenido = manifiesto.read()
+        except FileNotFoundError:
+            # El juego se desinstaló o se canceló la descarga
+            self.contador.quitar(ruta)
+            return
+
+        coincidencia = re.search(r'"StateFlags"\s+"(\d+)"', contenido)
+        if coincidencia is None:
+            # Archivo a medio escribir: se espera al siguiente evento
+            return
+
+        if esta_descargando(int(coincidencia.group(1))):
+            self.contador.agregar(ruta)
+        else:
+            self.contador.quitar(ruta)
+
+
+def esta_descargando(estado: int) -> bool:
+    """Indica si el StateFlags corresponde a una descarga activa (no pausada)."""
+    bits_activos = (
+        STEAM_ACTUALIZACION_EJECUTANDO
+        | STEAM_ACTUALIZACION_INICIADA
+        | STEAM_DESCARGANDO
     )
-    observer = Observer()
-    observer.schedule(event_handler, path, recursive=False)
-    observer.start()
-    try:
-        descarga_terminada.wait()
-    finally:
-        observer.stop()
-        observer.join()
+    esta_activa = bool(estado & bits_activos)
+    esta_pausada = bool(estado & STEAM_ACTUALIZACION_PAUSADA)
 
+    return esta_activa and not esta_pausada
+
+
+def sit_download(carpetas_y_manejadores: list[tuple[str, ManejadorDescargas]],
+                 contador: ContadorDescargas):
+    """Vigila las carpetas indicadas y corre el comando al acabar las descargas."""
+    observadores = []
+
+    try:
+        # Un observador (un hilo) por cada origen de descargas
+        for carpeta, manejador in carpetas_y_manejadores:
+            observador = Observer()
+            observador.schedule(manejador, carpeta, recursive=False)
+            observador.start()
+            observadores.append(observador)
+
+        # Se escanea después de empezar a vigilar para no perder cambios
+        for carpeta, manejador in carpetas_y_manejadores:
+            manejador.escanear(carpeta)
+
+        if contador.total() == 0:
+            print("No hay descargas en curso")
+            return
+
+        contador.esperar_fin()
+        print("Todas las descargas terminaron")
+        subprocess.run(COMANDO)
+    finally:
+        for observador in observadores:
+            observador.stop()
+            observador.join()
+
+
+def leer_argumentos(parser: argparse.ArgumentParser) -> argparse.Namespace:
+    parser.add_argument("--steam", action="store_true",
+                        help="esperar las descargas de Steam")
+    parser.add_argument("--browser", action="store_true",
+                        help="esperar las descargas del navegador (por defecto)")
+    parser.add_argument("path", nargs="?", default="~/Downloads",
+                        help="carpeta de descargas del navegador")
+    return parser.parse_args()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Ejecuta un comando cuando se completa una descarga"
+    )
+    args = leer_argumentos(parser)
+
+    vigilar_steam = args.steam
+    vigilar_navegador = args.browser or not args.steam
+
+    contador = ContadorDescargas()
+    carpetas_y_manejadores = []
+
+    if vigilar_navegador:
+        ruta_navegador = os.path.expanduser(args.path)
+        carpetas_y_manejadores.append((ruta_navegador, ManejadorNavegador(contador)))
+
+    if vigilar_steam:
+        ruta_steam = os.path.expanduser(RUTA_STEAM)
+        carpetas_y_manejadores.append((ruta_steam, ManejadorSteam(contador)))
+
+    for carpeta, _ in carpetas_y_manejadores:
+        if not os.path.isdir(carpeta):
+            parser.error(f"No existe la carpeta: {carpeta}")
+
+    try:
+        sit_download(carpetas_y_manejadores, contador)
+    except KeyboardInterrupt:
+        print("\nEspera cancelada")
+
+
+if __name__ == "__main__":
+    main()
